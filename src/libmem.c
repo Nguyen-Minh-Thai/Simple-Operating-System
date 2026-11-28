@@ -18,6 +18,7 @@
 #include "libmem.h"
 #include "dma.h"
 #include "sysbus.h"
+#include "dpi_rtl.h"
 #include <stdlib.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -25,6 +26,292 @@
 
 static pthread_mutex_t mmvm_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t kmm_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t dma_memcpy_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t dma_memcpy_done = PTHREAD_COND_INITIALIZER;
+
+
+struct dma_chunk {
+  uint64_t source;
+  uint64_t destination;
+  uint32_t size;
+  int use_dma;
+};
+
+struct dma_pending_copy {
+  uint32_t pid;
+  uint32_t source_region;
+  uint32_t destination_region;
+  struct memphy_struct *mram;
+  struct dma_chunk *chunks;
+  size_t chunk_count;
+  size_t next_chunk;
+  int result;
+  int started;
+  int complete;
+  struct dma_pending_copy *next;
+};
+
+static struct dma_pending_copy *dma_pending_copies;
+static struct dma_pending_copy *dma_active_copy;
+
+struct kmem_region {
+  uint32_t pid;
+  uint32_t rgid;
+  size_t size;
+  addr_t start;
+  struct kmem_region *next;
+};
+
+static struct kmem_region *kmem_regions;
+
+
+
+int enlist_vm_freerg_list(struct mm_struct *mm, struct vm_rg_struct *rg_elmt);
+
+static int dma_start_chunk_locked(struct dma_pending_copy *pending)
+{
+  if (pending == NULL)
+    return -1;
+
+  while (pending->next_chunk < pending->chunk_count)
+  {
+    struct dma_chunk *chunk = &pending->chunks[pending->next_chunk];
+    if (chunk->use_dma)
+    {
+      if (do_dma_async(NULL, chunk->source, chunk->destination,
+                       chunk->size) != 0)
+        return -1;
+      dma_active_copy = pending;
+      return 0;
+    }
+
+    for (uint32_t i = 0; i < chunk->size; i++)
+    {
+      BYTE value;
+      if (MEMPHY_read(pending->mram, chunk->source + i, &value) != 0 ||
+          MEMPHY_write(pending->mram, chunk->destination + i, value) != 0)
+        return -1;
+    }
+    pending->next_chunk++;
+  }
+
+  pending->complete = 1;
+  return 0;
+}
+
+static void dma_start_next_locked(void)
+{
+  struct dma_pending_copy *pending;
+
+  if (dma_active_copy != NULL)
+    return;
+
+  for (pending = dma_pending_copies; pending != NULL; pending = pending->next)
+  {
+    if (pending->started || pending->complete)
+      continue;
+    pending->started = 1;
+    if (dma_start_chunk_locked(pending) != 0)
+    {
+      pending->result = -1;
+      pending->complete = 1;
+      fprintf(stderr, "DMA could not start a request for PID %u\n",
+              pending->pid);
+      pthread_cond_broadcast(&dma_memcpy_done);
+      continue;
+    }
+    if (pending->complete)
+      pthread_cond_broadcast(&dma_memcpy_done);
+    if (dma_active_copy != NULL)
+      return;
+  }
+}
+
+static int dma_has_pending_locked(uint32_t pid)
+{
+  struct dma_pending_copy *pending;
+
+  for (pending = dma_pending_copies; pending != NULL; pending = pending->next)
+  {
+    if (pending->pid == pid)
+      return 1;
+  }
+  return 0;
+}
+
+static int dma_region_has_pending_locked(uint32_t pid, uint32_t rgid)
+{
+  struct dma_pending_copy *pending;
+
+  for (pending = dma_pending_copies; pending != NULL; pending = pending->next)
+  {
+    if (pending->pid == pid && !pending->complete &&
+        (pending->source_region == rgid ||
+         pending->destination_region == rgid))
+      return 1;
+  }
+  return 0;
+}
+
+static void dma_collect_completed_region_locked(uint32_t pid, uint32_t rgid)
+{
+  struct dma_pending_copy **link = &dma_pending_copies;
+
+  while (*link != NULL)
+  {
+    struct dma_pending_copy *pending = *link;
+    if (pending->pid == pid && pending->complete &&
+        (pending->source_region == rgid ||
+         pending->destination_region == rgid))
+    {
+      *link = pending->next;
+      free(pending->chunks);
+      free(pending);
+    }
+    else
+      link = &pending->next;
+  }
+}
+
+/* Returns with dma_memcpy_lock held; the caller must then take mmvm_lock. */
+static void dma_lock_region(struct pcb_t *caller, uint32_t rgid)
+{
+  pthread_mutex_lock(&dma_memcpy_lock);
+  while (dma_region_has_pending_locked(caller->pid, rgid))
+  {
+    dma_collect_completed_region_locked(caller->pid, rgid);
+    if (dma_region_has_pending_locked(caller->pid, rgid))
+      pthread_cond_wait(&dma_memcpy_done, &dma_memcpy_lock);
+  }
+  dma_collect_completed_region_locked(caller->pid, rgid);
+}
+
+static int dma_has_inflight_locked(void)
+{
+  struct dma_pending_copy *pending;
+
+  for (pending = dma_pending_copies; pending != NULL; pending = pending->next)
+  {
+    if (!pending->complete)
+      return 1;
+  }
+  return 0;
+}
+
+static int dma_collect_completed_locked(uint32_t pid)
+{
+  struct dma_pending_copy **link = &dma_pending_copies;
+  int result = 0;
+
+  while (*link != NULL)
+  {
+    struct dma_pending_copy *pending = *link;
+    if (pending->pid == pid && pending->complete)
+    {
+      if (pending->result != 0)
+        result = -1;
+      *link = pending->next;
+      free(pending->chunks);
+      free(pending);
+    }
+    else
+      link = &pending->next;
+  }
+  return result;
+}
+
+static struct kmem_region *find_kmem_region(uint32_t pid, uint32_t rgid)
+{
+  struct kmem_region *region;
+
+  for (region = kmem_regions; region != NULL; region = region->next)
+  {
+    if (region->pid == pid && region->rgid == rgid)
+      return region;
+  }
+  return NULL;
+}
+
+static void forget_kmem_region(uint32_t pid, uint32_t rgid)
+{
+  struct kmem_region **link;
+
+  pthread_mutex_lock(&kmm_lock);
+  link = &kmem_regions;
+  while (*link != NULL)
+  {
+    struct kmem_region *region = *link;
+    if (region->pid == pid && region->rgid == rgid)
+    {
+      *link = region->next;
+      free(region);
+      break;
+    }
+    link = &region->next;
+  }
+  pthread_mutex_unlock(&kmm_lock);
+}
+
+static int remove_kmem_region(struct pcb_t *caller, uint32_t rgid)
+{
+  struct kmem_region **link = &kmem_regions;
+
+  while (*link != NULL)
+  {
+    struct kmem_region *region = *link;
+    if (region->pid == caller->pid && region->rgid == rgid)
+    {
+      struct vm_area_struct *kernel_vma = get_vma_by_num(caller->mm, 1);
+      struct vm_rg_struct *freed_region;
+      if (kernel_vma == NULL)
+        return -1;
+      freed_region = calloc(1, sizeof(*freed_region));
+      if (freed_region == NULL)
+        return -1;
+      freed_region->vmaid = 1;
+      freed_region->rg_start = region->start;
+      freed_region->rg_end = region->start + region->size;
+      if (enlist_vm_freerg_list(caller->mm, freed_region) != 0)
+      {
+        free(freed_region);
+        return -1;
+      }
+      *link = region->next;
+      free(region);
+      return 0;
+    }
+    link = &region->next;
+  }
+  return -1;
+}
+
+void libkmem_release_process(uint32_t pid)
+{
+  struct kmem_region **link;
+
+  pthread_mutex_lock(&kmm_lock);
+  link = &kmem_regions;
+  while (*link != NULL)
+  {
+    struct kmem_region *region = *link;
+    if (region->pid == pid)
+    {
+      *link = region->next;
+      free(region);
+    }
+    else
+    {
+      link = &region->next;
+    }
+  }
+  pthread_mutex_unlock(&kmm_lock);
+}
+
+/*enlist_vm_freerg_list - add new rg to freerg_list
+ *@mm: memory region
+ *@rg_elmt: new region
+ *
+ */
 
 /* Mode independent paging helpers */
 #ifdef MM64
@@ -292,13 +579,11 @@ static int __kfree_region(struct pcb_t *caller, struct vm_rg_struct *rgnode)
 int __free(struct pcb_t *caller, int vmaid, int rgid)
 {
   (void)vmaid;
-  pthread_mutex_lock(&mmvm_lock);
-
   if (caller == NULL || caller->mm == NULL || rgid < 0 || rgid >= PAGING_MAX_SYMTBL_SZ)
-  {
-    pthread_mutex_unlock(&mmvm_lock);
     return -1;
-  }
+
+  dma_lock_region(caller, (uint32_t)rgid);
+  pthread_mutex_lock(&mmvm_lock);
 
   /* TODO: Manage the collect freed region to freerg_list */
   struct vm_rg_struct *rgnode = get_symrg_byid(caller->mm, rgid);
@@ -306,6 +591,7 @@ int __free(struct pcb_t *caller, int vmaid, int rgid)
   if (rgnode == NULL || (rgnode->rg_start == 0 && rgnode->rg_end == 0))
   {
     pthread_mutex_unlock(&mmvm_lock);
+    pthread_mutex_unlock(&dma_memcpy_lock);
     return -1;
   }
 
@@ -315,7 +601,9 @@ int __free(struct pcb_t *caller, int vmaid, int rgid)
   if (IS_KERNEL_ADDR(rgnode->rg_start))
   {
     __kfree_region(caller, rgnode);
+    forget_kmem_region(caller->pid, (uint32_t)rgid);
     pthread_mutex_unlock(&mmvm_lock);
+    pthread_mutex_unlock(&dma_memcpy_lock);
     return 0;
   }
 #endif
@@ -326,6 +614,7 @@ int __free(struct pcb_t *caller, int vmaid, int rgid)
   if (freerg_node == NULL)
   {
     pthread_mutex_unlock(&mmvm_lock);
+    pthread_mutex_unlock(&dma_memcpy_lock);
     return -1;
   }
 
@@ -342,6 +631,7 @@ int __free(struct pcb_t *caller, int vmaid, int rgid)
   enlist_vm_freerg_list(caller->mm, freerg_node);
 
   pthread_mutex_unlock(&mmvm_lock);
+  pthread_mutex_unlock(&dma_memcpy_lock);
   return 0;
 }
 
@@ -415,7 +705,7 @@ int libfree(struct pcb_t *proc, uint32_t reg_index)
  *@caller: caller
  *
  */
-int pg_getpage(struct mm_struct *mm, int pgn, int *fpn, struct pcb_t *caller)
+int pg_getpage(struct mm_struct *mm, addr_t pgn, int *fpn, struct pcb_t *caller)
 {
 
   uint64_t pte = pte_get_entry(mm, pgn, caller);
@@ -481,6 +771,44 @@ int pg_getpage(struct mm_struct *mm, int pgn, int *fpn, struct pcb_t *caller)
   return 0;
 }
 
+static int dma_translate_address(struct pcb_t *caller, addr_t virtual_address,
+                                 uint64_t *physical_address)
+{
+  struct mm_struct *address_mm;
+  addr_t page_number;
+  addr_t frame_address;
+  int frame_number;
+
+  if (caller == NULL || caller->krnl == NULL ||
+      caller->krnl->mram == NULL || physical_address == NULL)
+    return -1;
+
+  if (IS_KERNEL_ADDR(virtual_address))
+  {
+    address_mm = caller->krnl->mm;
+    if (address_mm == NULL)
+      return -1;
+  }
+  else
+  {
+    address_mm = caller->mm;
+    if (address_mm == NULL)
+      return -1;
+  }
+
+  page_number = virtual_address / PAGING64_PAGESZ;
+  if (pg_getpage(address_mm, page_number, &frame_number, caller) != 0 ||
+      frame_number < 0)
+    return -1;
+
+  frame_address = (addr_t)frame_number * PAGING64_PAGESZ +
+                  (virtual_address & (PAGING64_PAGESZ - 1));
+  if (frame_address >= (addr_t)caller->krnl->mram->maxsz)
+    return -1;
+  *physical_address = (uint64_t)frame_address;
+  return 0;
+}
+
 /*pg_getval - read value at given offset
  *@mm: memory region
  *@addr: virtual address to acess
@@ -489,7 +817,7 @@ int pg_getpage(struct mm_struct *mm, int pgn, int *fpn, struct pcb_t *caller)
  */
 int pg_getval(struct mm_struct *mm, addr_t addr, BYTE *data, struct pcb_t *caller)
 {
-  int pgn = OS_PGN(addr);
+  addr_t pgn = OS_PGN(addr);
   int off = OS_OFFST(addr);
   int fpn;
 
@@ -525,7 +853,7 @@ int pg_getval(struct mm_struct *mm, addr_t addr, BYTE *data, struct pcb_t *calle
  */
 int pg_setval(struct mm_struct *mm, addr_t addr, BYTE value, struct pcb_t *caller)
 {
-  int pgn = OS_PGN(addr);
+  addr_t pgn = OS_PGN(addr);
   int off = OS_OFFST(addr);
   int fpn;
 
@@ -561,6 +889,11 @@ int pg_setval(struct mm_struct *mm, addr_t addr, BYTE value, struct pcb_t *calle
  */
 int __read(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE *data)
 {
+  if (caller == NULL || caller->mm == NULL ||
+      rgid < 0 || rgid >= PAGING_MAX_SYMTBL_SZ || data == NULL)
+    return -1;
+
+  dma_lock_region(caller, (uint32_t)rgid);
   pthread_mutex_lock(&mmvm_lock);
   struct vm_rg_struct *currg = get_symrg_byid(caller->mm, rgid);
   struct vm_area_struct *cur_vma = macos_get_target_vma(caller->mm, vmaid);
@@ -572,6 +905,7 @@ int __read(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE *data)
     printf("Invalid memory operation: PID=%d read on unallocated region %d\n",
            caller->pid, rgid);
     pthread_mutex_unlock(&mmvm_lock);
+    pthread_mutex_unlock(&dma_memcpy_lock);
     return -1;
   }
 
@@ -580,6 +914,7 @@ int __read(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE *data)
     printf("Invalid memory operation: PID=%d out-of-bounds offset=" FORMAT_ADDR " on region %d\n",
           caller->pid, offset, rgid);
     pthread_mutex_unlock(&mmvm_lock);
+    pthread_mutex_unlock(&dma_memcpy_lock);
     return -1;
   }
 
@@ -590,6 +925,7 @@ int __read(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE *data)
     printf("Invalid memory operation: PID=%d userspace READ on kernelspace address\n",
            caller->pid);
     pthread_mutex_unlock(&mmvm_lock);
+    pthread_mutex_unlock(&dma_memcpy_lock);
     return -1;
   }
 #endif
@@ -598,6 +934,7 @@ int __read(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE *data)
   int val = pg_getval(caller->mm, currg->rg_start + offset, data, caller);
 
   pthread_mutex_unlock(&mmvm_lock);
+  pthread_mutex_unlock(&dma_memcpy_lock);
   return val;
 }
 
@@ -619,7 +956,8 @@ int libread(
   if (val != 0)
     return val;
 
-  *destination = (uint32_t)(unsigned char)data;
+  if (destination != NULL)
+    *destination = (uint32_t)(unsigned char)data;
 #ifdef IODUMP
   /* TODO dump IO content (if needed) */
   printf("===== PHYSICAL MEMORY AFTER READING =====\n");
@@ -643,6 +981,11 @@ int libread(
  */
 int __write(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE value)
 {
+  if (caller == NULL || caller->mm == NULL ||
+      rgid < 0 || rgid >= PAGING_MAX_SYMTBL_SZ)
+    return -1;
+
+  dma_lock_region(caller, (uint32_t)rgid);
   pthread_mutex_lock(&mmvm_lock);
   struct vm_rg_struct *currg = get_symrg_byid(caller->mm, rgid);
   struct vm_area_struct *cur_vma = macos_get_target_vma(caller->mm, vmaid);
@@ -653,6 +996,7 @@ int __write(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE value
     printf("Invalid memory operation: PID=%d write on unallocated region %d\n",
            caller->pid, rgid);
     pthread_mutex_unlock(&mmvm_lock);
+    pthread_mutex_unlock(&dma_memcpy_lock);
     return -1;
   }
 
@@ -661,6 +1005,7 @@ int __write(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE value
     printf("Invalid memory operation: PID=%d out-of-bounds offset=" FORMAT_ADDR " on region %d\n",
            caller->pid, offset, rgid);
     pthread_mutex_unlock(&mmvm_lock);
+    pthread_mutex_unlock(&dma_memcpy_lock);
     return -1;
   }
 
@@ -671,6 +1016,7 @@ int __write(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE value
     printf("Invalid memory operation: PID=%d userspace WRITE on kernelspace address\n",
            caller->pid);
     pthread_mutex_unlock(&mmvm_lock);
+    pthread_mutex_unlock(&dma_memcpy_lock);
     return -1;
   }
 #endif
@@ -679,6 +1025,7 @@ int __write(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE value
   int val = pg_setval(caller->mm, currg->rg_start + offset, value, caller);
 
   pthread_mutex_unlock(&mmvm_lock);
+  pthread_mutex_unlock(&dma_memcpy_lock);
   return val;
 }
 
@@ -719,22 +1066,43 @@ int libwrite(
  */
 int libkmem_malloc(struct pcb_t *caller, uint32_t size, uint32_t reg_index)
 {
-  /*
-   * TODO: provide OS level management
-   *       and forward the request to helper
-   */
+  struct kmem_region *region;
   addr_t addr = 0;
+
+  if (caller == NULL || caller->mm == NULL || caller->krnl == NULL ||
+      size == 0 || reg_index >= PAGING_MAX_SYMTBL_SZ)
+    return -1;
+
+  pthread_mutex_lock(&kmm_lock);
+  if (find_kmem_region(caller->pid, reg_index) != NULL)
+  {
+    pthread_mutex_unlock(&kmm_lock);
+    return -1;
+  }
+  pthread_mutex_unlock(&kmm_lock);
+
+  region = calloc(1, sizeof(*region));
+  if (region == NULL)
+    return -1;
+
   addr_t val = __kmalloc(caller, 0, reg_index, size, &addr);
 
-  /*
-   * TODO: provide OS kmem allocation validation
-   */
   if (val == 0 || addr == 0)
   {
+    free(region);
     printf("libkmem_malloc failed: PID=%d region=%d size=%u\n",
            caller->pid, reg_index, size);
     return -1;
   }
+
+  region->pid = caller->pid;
+  region->rgid = reg_index;
+  region->size = size;
+  region->start = addr;
+  pthread_mutex_lock(&kmm_lock);
+  region->next = kmem_regions;
+  kmem_regions = region;
+  pthread_mutex_unlock(&kmm_lock);
 
   caller->regs[reg_index] = addr;
 
@@ -821,25 +1189,12 @@ addr_t __kmalloc(struct pcb_t *caller, int vmaid, int rgid, addr_t size, addr_t 
 
 
 
-/*libmem_dma_memcpy - DMA memcpy
- *@caller: caller
- *@src: source region
- *@dst: destination region
- *@offset: memory offset
- *@size: copied data size
- */
-int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t offset, uint32_t size)
+/* Collect completed requests for a process; the IRQ handler advances DMA. */
+int libmem_dma_poll(struct pcb_t *caller)
 {
-  /* TODO: provide DMA mempy */
-  struct vm_rg_struct *rs = get_symrg_byid(caller->mm, src);
-  struct vm_rg_struct *rd = get_symrg_byid(caller->mm, dst);
+  int result;
 
-  if (rs == NULL || rd == NULL ||
-      (rs->rg_start == 0 && rs->rg_end == 0) ||
-      (rd->rg_start == 0 && rd->rg_end == 0))
-  {
-    printf("dma_memcpy failed: PID=%d invalid region src=%d dst=%d\n",
-           caller->pid, src, dst);
+  if (caller == NULL)
     return -1;
   }
 
@@ -1034,9 +1389,23 @@ int virt_to_phys(struct pcb_t *caller, addr_t vaddr, addr_t *paddr)
   int fpn;
   if (pg_getpage(caller->mm, OS_PGN(vaddr), &fpn, caller) != 0)
     return -1;
-  *paddr = (addr_t)fpn * OS_PAGESZ + OS_OFFST(vaddr);
+  if (libmem_dma_wait(caller) != 0)
+  {
+    fprintf(stderr, "DMA failed before copying to user memory for PID %u\n",
+            caller->pid);
+    return -1;
+  }
+  for (i = 0; i < size; i++)
+  {
+    if (__read_kernel_mem(caller, 1, (int)source,
+                          (addr_t)offset + i, &data) != 0 ||
+        __write_user_mem(caller, 0, (int)destination, (addr_t)offset + i,
+                         data) != 0)
+      return -1;
+  }
   return 0;
 }
+
 
 /*__read_kernel_mem - read value in kernel region memory
  *@caller: caller
@@ -1050,6 +1419,12 @@ int __read_kernel_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, 
   /* TODO: provide OS memory operator for kernel memory region */
   (void)vmaid;
 #ifdef MM64
+  if (caller == NULL || caller->mm == NULL || caller->krnl == NULL ||
+      rgid < 0 || rgid >= PAGING_MAX_SYMTBL_SZ || data == NULL)
+    return -1;
+
+  dma_lock_region(caller, (uint32_t)rgid);
+  pthread_mutex_lock(&mmvm_lock);
   pthread_mutex_lock(&kmm_lock);
   struct vm_rg_struct *currg = get_symrg_byid(caller->mm, rgid);
 
@@ -1058,6 +1433,8 @@ int __read_kernel_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, 
       !IS_KERNEL_ADDR(currg->rg_start))
   {
     pthread_mutex_unlock(&kmm_lock);
+    pthread_mutex_unlock(&mmvm_lock);
+    pthread_mutex_unlock(&dma_memcpy_lock);
     return -1;
   }
 
@@ -1067,14 +1444,18 @@ int __read_kernel_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, 
   if (!PAGING_PAGE_PRESENT(pte))
   {
     pthread_mutex_unlock(&kmm_lock);
+    pthread_mutex_unlock(&mmvm_lock);
+    pthread_mutex_unlock(&dma_memcpy_lock);
     return -1;
   }
 
   addr_t phyaddr = (addr_t)PAGING_FPN(pte) * OS_PAGESZ + OS_OFFST(kaddr);
-  MEMPHY_read(caller->krnl->mram, phyaddr, data);
+  int result = MEMPHY_read(caller->krnl->mram, phyaddr, data);
 
   pthread_mutex_unlock(&kmm_lock);
-  return 0;
+  pthread_mutex_unlock(&mmvm_lock);
+  pthread_mutex_unlock(&dma_memcpy_lock);
+  return result;
 #else
   return -1;
 #endif
@@ -1092,6 +1473,12 @@ int __write_kernel_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset,
   /* TODO: provide OS memory operator for kernel memory region */
   (void)vmaid;
 #ifdef MM64
+  if (caller == NULL || caller->mm == NULL || caller->krnl == NULL ||
+      rgid < 0 || rgid >= PAGING_MAX_SYMTBL_SZ)
+    return -1;
+
+  dma_lock_region(caller, (uint32_t)rgid);
+  pthread_mutex_lock(&mmvm_lock);
   pthread_mutex_lock(&kmm_lock);
   struct vm_rg_struct *currg = get_symrg_byid(caller->mm, rgid);
 
@@ -1100,6 +1487,8 @@ int __write_kernel_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset,
       !IS_KERNEL_ADDR(currg->rg_start))
   {
     pthread_mutex_unlock(&kmm_lock);
+    pthread_mutex_unlock(&mmvm_lock);
+    pthread_mutex_unlock(&dma_memcpy_lock);
     return -1;
   }
 
@@ -1109,14 +1498,18 @@ int __write_kernel_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset,
   if (!PAGING_PAGE_PRESENT(pte))
   {
     pthread_mutex_unlock(&kmm_lock);
+    pthread_mutex_unlock(&mmvm_lock);
+    pthread_mutex_unlock(&dma_memcpy_lock);
     return -1;
   }
 
   addr_t phyaddr = (addr_t)PAGING_FPN(pte) * OS_PAGESZ + OS_OFFST(kaddr);
-  MEMPHY_write(caller->krnl->mram, phyaddr, value);
+  int result = MEMPHY_write(caller->krnl->mram, phyaddr, value);
 
   pthread_mutex_unlock(&kmm_lock);
-  return 0;
+  pthread_mutex_unlock(&mmvm_lock);
+  pthread_mutex_unlock(&dma_memcpy_lock);
+  return result;
 #else
   return -1;
 #endif
@@ -1133,18 +1526,34 @@ int __read_user_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BY
 {
   /* TODO: provide OS level management user memory access */
   (void)vmaid;
-  struct vm_rg_struct *currg = get_symrg_byid(caller->mm, rgid);
+  if (caller == NULL || caller->mm == NULL ||
+      rgid < 0 || rgid >= PAGING_MAX_SYMTBL_SZ || data == NULL)
+    return -1;
 
+  dma_lock_region(caller, (uint32_t)rgid);
+  pthread_mutex_lock(&mmvm_lock);
+  struct vm_rg_struct *currg = get_symrg_byid(caller->mm, rgid);
   if (currg == NULL ||
       (currg->rg_start == 0 && currg->rg_end == 0))
+  {
+    pthread_mutex_unlock(&mmvm_lock);
+    pthread_mutex_unlock(&dma_memcpy_lock);
     return -1;
+  }
 
 #ifdef MM64
   if (IS_KERNEL_ADDR(currg->rg_start))
+  {
+    pthread_mutex_unlock(&mmvm_lock);
+    pthread_mutex_unlock(&dma_memcpy_lock);
     return -1; /* not a userspace region */
+  }
 #endif
 
-  return pg_getval(caller->mm, currg->rg_start + offset, data, caller);
+  int result = pg_getval(caller->mm, currg->rg_start + offset, data, caller);
+  pthread_mutex_unlock(&mmvm_lock);
+  pthread_mutex_unlock(&dma_memcpy_lock);
+  return result;
 }
 
 
@@ -1159,18 +1568,34 @@ int __write_user_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, B
 {
   /* TODO: provide OS level management user memory access */
   (void)vmaid;
-  struct vm_rg_struct *currg = get_symrg_byid(caller->mm, rgid);
+  if (caller == NULL || caller->mm == NULL ||
+      rgid < 0 || rgid >= PAGING_MAX_SYMTBL_SZ)
+    return -1;
 
+  dma_lock_region(caller, (uint32_t)rgid);
+  pthread_mutex_lock(&mmvm_lock);
+  struct vm_rg_struct *currg = get_symrg_byid(caller->mm, rgid);
   if (currg == NULL ||
       (currg->rg_start == 0 && currg->rg_end == 0))
+  {
+    pthread_mutex_unlock(&mmvm_lock);
+    pthread_mutex_unlock(&dma_memcpy_lock);
     return -1;
+  }
 
 #ifdef MM64
   if (IS_KERNEL_ADDR(currg->rg_start))
+  {
+    pthread_mutex_unlock(&mmvm_lock);
+    pthread_mutex_unlock(&dma_memcpy_lock);
     return -1; /* not a userspace region */
+  }
 #endif
 
-  return pg_setval(caller->mm, currg->rg_start + offset, value, caller);
+  int result = pg_setval(caller->mm, currg->rg_start + offset, value, caller);
+  pthread_mutex_unlock(&mmvm_lock);
+  pthread_mutex_unlock(&dma_memcpy_lock);
+  return result;
 }
 
 
