@@ -32,14 +32,18 @@ static pthread_mutex_t kmm_lock = PTHREAD_MUTEX_INITIALIZER;
 #define OS_PGN(addr)       ((addr_t)(addr) >> PAGING64_ADDR_PT_SHIFT)
 #define OS_OFFST(addr)     ((addr_t)(addr) & (PAGING64_PAGESZ - 1))
 #define OS_ALIGNSZ(sz)     PAGING64_PAGE_ALIGNSZ(sz)
-#define DMA_QUEUE_CAP 16
 #else
 #define OS_PAGESZ          PAGING_PAGESZ
 #define OS_PGN(addr)       PAGING_PGN(addr)
 #define OS_OFFST(addr)     PAGING_OFFST(addr)
 #define OS_ALIGNSZ(sz)     PAGING_PAGE_ALIGNSZ(sz)
 #endif
-
+#ifndef DMA_QUEUE_CAP
+#define DMA_QUEUE_CAP 16
+#endif
+#ifndef DMA_MAX_ACTIVE_REGIONS
+#define DMA_MAX_ACTIVE_REGIONS 64
+#endif
 /* Helper: choose VMA ID (Small / Medium / Large) by requested size */
 static int macos_select_vmaid_by_size(addr_t size)
 {
@@ -97,6 +101,10 @@ static struct vm_area_struct *macos_get_target_vma(struct mm_struct *mm, int vma
 int dma_submit_async(struct pcb_t *caller, uint64_t src_phys,
                      uint64_t dst_phys, uint64_t length);
 int dma_wait_all(void);
+
+void dma_lock_region(struct pcb_t *caller, addr_t addr, addr_t size);
+void dma_register_region(struct pcb_t *caller, addr_t start, addr_t end);
+void dma_release_region(struct pcb_t *caller, addr_t start, addr_t end);
 
 /*enlist_vm_freerg_list - add new rg to freerg_list of its corresponding VMA
  *@mm: memory region
@@ -586,6 +594,7 @@ int __read(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE *data)
   }
 #endif
 
+  dma_lock_region(caller, currg->rg_start + offset, 1);
   int val = pg_getval(caller->mm, currg->rg_start + offset, data, caller);
 
   pthread_mutex_unlock(&mmvm_lock);
@@ -666,6 +675,7 @@ int __write(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE value
   }
 #endif
 
+  dma_lock_region(caller, currg->rg_start + offset, 1);
   int val = pg_setval(caller->mm, currg->rg_start + offset, value, caller);
 
   pthread_mutex_unlock(&mmvm_lock);
@@ -844,7 +854,16 @@ int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t
    * the system bus and raises dma_done_callback() as the completion
    * interrupt.
    */
+  addr_t src_start = rs->rg_start + offset;
+  addr_t src_end = src_start + size;
+  addr_t dst_start = rd->rg_start + offset;
+  addr_t dst_end = dst_start + size;
+
+  dma_register_region(caller, src_start, src_end);
+  dma_register_region(caller, dst_start, dst_end);
+
   uint32_t copied = 0;
+  int submitted = 0;
   while (copied < size)
   {
     addr_t svaddr = rs->rg_start + offset + copied;
@@ -854,11 +873,14 @@ int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t
     if (virt_to_phys(caller, svaddr, &sphys) != 0 ||
         virt_to_phys(caller, dvaddr, &dphys) != 0)
     {
+      if (submitted)
+        dma_wait_all();
+      dma_release_region(caller, src_start, src_end);
+      dma_release_region(caller, dst_start, dst_end);
       printf("dma_memcpy failed: PID=%d cannot translate bus address\n",
              caller->pid);
       return -1;
     }
-
 
     uint32_t left = size - copied;
     uint32_t smax = OS_PAGESZ - OS_OFFST(svaddr);
@@ -868,18 +890,28 @@ int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t
 
     if (dma_submit_async(caller, sphys, dphys, chunk) != 0)
     {
+      if (submitted)
+        dma_wait_all();
+      dma_release_region(caller, src_start, src_end);
+      dma_release_region(caller, dst_start, dst_end);
       printf("dma_memcpy failed: PID=%d DMA engine error\n", caller->pid);
       return -1;
     }
 
+    submitted = 1;
     copied += chunk;
   }
 
   if (dma_wait_all() != 0)
   {
+    dma_release_region(caller, src_start, src_end);
+    dma_release_region(caller, dst_start, dst_end);
     printf("dma_memcpy failed: PID=%d DMA engine error\n", caller->pid);
     return -1;
   }
+
+  dma_release_region(caller, src_start, src_end);
+  dma_release_region(caller, dst_start, dst_end);
   return 0;
 }
 
@@ -893,6 +925,18 @@ int libkmem_copy_from_user(struct pcb_t *caller, uint32_t source, uint32_t desti
    */
   uint32_t i;
   BYTE data;
+
+  if (caller != NULL && caller->mm != NULL && size > 0)
+  {
+    struct vm_rg_struct *rs = get_symrg_byid(caller->mm, source);
+    struct vm_rg_struct *rd = get_symrg_byid(caller->mm, destination);
+
+    if (rs != NULL && !(rs->rg_start == 0 && rs->rg_end == 0))
+      dma_lock_region(caller, rs->rg_start + offset, size);
+
+    if (rd != NULL && !(rd->rg_start == 0 && rd->rg_end == 0))
+      dma_lock_region(caller, rd->rg_start + offset, size);
+  }
 
   for (i = 0; i < size; i++)
   {
@@ -928,6 +972,18 @@ int libkmem_copy_to_user(struct pcb_t *caller, uint32_t source, uint32_t destina
    */
   uint32_t i;
   BYTE data;
+
+  if (caller != NULL && caller->mm != NULL && size > 0)
+  {
+    struct vm_rg_struct *rs = get_symrg_byid(caller->mm, source);
+    struct vm_rg_struct *rd = get_symrg_byid(caller->mm, destination);
+
+    if (rs != NULL && !(rs->rg_start == 0 && rs->rg_end == 0))
+      dma_lock_region(caller, rs->rg_start + offset, size);
+
+    if (rd != NULL && !(rd->rg_start == 0 && rd->rg_end == 0))
+      dma_lock_region(caller, rd->rg_start + offset, size);
+  }
 
   for (i = 0; i < size; i++)
   {
@@ -1291,10 +1347,12 @@ struct dma_request_t {
   int detached;
 };
 
-static pthread_mutex_t dma_mb_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t dma_mb_newreq = PTHREAD_COND_INITIALIZER;
-static pthread_cond_t dma_mb_done = PTHREAD_COND_INITIALIZER;
-static struct dma_request_t *dma_mailbox = NULL;
+struct dma_active_region_t {
+  int in_use;
+  struct pcb_t *caller;
+  addr_t start;
+  addr_t end;
+};
 
 static pthread_mutex_t dma_q_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t dma_q_has_req = PTHREAD_COND_INITIALIZER;
@@ -1308,6 +1366,91 @@ static int dma_count = 0;
 static int dma_inflight = 0;
 static int dma_last_err = 0;
 
+static pthread_mutex_t dma_reg_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t dma_reg_cond = PTHREAD_COND_INITIALIZER;
+static struct dma_active_region_t dma_active_regions[DMA_MAX_ACTIVE_REGIONS];
+
+static int dma_ranges_overlap(addr_t s1, addr_t e1, addr_t s2, addr_t e2)
+{
+  return (s1 < e2) && (s2 < e1);
+}
+
+void dma_register_region(struct pcb_t *caller, addr_t start, addr_t end)
+{
+  if (caller == NULL || start >= end)
+    return;
+
+  pthread_mutex_lock(&dma_reg_lock);
+  for (int i = 0; i < DMA_MAX_ACTIVE_REGIONS; i++)
+  {
+    if (!dma_active_regions[i].in_use)
+    {
+      dma_active_regions[i].in_use = 1;
+      dma_active_regions[i].caller = caller;
+      dma_active_regions[i].start = start;
+      dma_active_regions[i].end = end;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&dma_reg_lock);
+}
+
+void dma_release_region(struct pcb_t *caller, addr_t start, addr_t end)
+{
+  if (caller == NULL || start >= end)
+    return;
+
+  pthread_mutex_lock(&dma_reg_lock);
+  for (int i = 0; i < DMA_MAX_ACTIVE_REGIONS; i++)
+  {
+    if (dma_active_regions[i].in_use &&
+        dma_active_regions[i].caller == caller &&
+        dma_active_regions[i].start == start &&
+        dma_active_regions[i].end == end)
+    {
+      dma_active_regions[i].in_use = 0;
+      dma_active_regions[i].caller = NULL;
+      dma_active_regions[i].start = 0;
+      dma_active_regions[i].end = 0;
+      pthread_cond_broadcast(&dma_reg_cond);
+      break;
+    }
+  }
+  pthread_mutex_unlock(&dma_reg_lock);
+}
+
+void dma_lock_region(struct pcb_t *caller, addr_t addr, addr_t size)
+{
+  if (caller == NULL || size == 0)
+    return;
+
+  addr_t req_start = addr;
+  addr_t req_end = addr + size;
+
+  pthread_mutex_lock(&dma_reg_lock);
+  for (;;)
+  {
+    int conflict = 0;
+    for (int i = 0; i < DMA_MAX_ACTIVE_REGIONS; i++)
+    {
+      if (dma_active_regions[i].in_use &&
+          dma_active_regions[i].caller == caller &&
+          dma_ranges_overlap(req_start, req_end,
+                             dma_active_regions[i].start,
+                             dma_active_regions[i].end))
+      {
+        conflict = 1;
+        break;
+      }
+    }
+
+    if (!conflict)
+      break;
+
+    pthread_cond_wait(&dma_reg_cond, &dma_reg_lock);
+  }
+  pthread_mutex_unlock(&dma_reg_lock);
+}
 
 static int dma_enqueue_req(struct pcb_t *caller, uint64_t src_phys,
                           uint64_t dst_phys, uint64_t length, int detached,
@@ -1385,23 +1528,6 @@ static void dma_complete_handler(struct dma_request_t *req, int rc)
   pthread_mutex_unlock(&dma_q_lock);
 }
 
-int dma_submit_and_wait(struct pcb_t *caller, uint64_t src_phys,
-                        uint64_t dst_phys, uint64_t length)
-{
-  struct dma_request_t *req = NULL;
-  if (dma_enqueue_req(caller, src_phys, dst_phys, length, 0, &req) != 0)
-    return -1;
-
-  pthread_mutex_lock(&dma_q_lock);
-  while (!req->done)
-    pthread_cond_wait(&dma_q_all_done, &dma_q_lock);
-  int rc = req->result;
-  free(req);
-  pthread_mutex_unlock(&dma_q_lock);
-
-  return rc;
-}
-
 void dma_worker_loop(void)
 {
   for (;;)
@@ -1425,10 +1551,8 @@ void dma_worker_loop(void)
                          (size_t)req->caller->krnl->mram->maxsz);
     }
 
-
     int rc = do_dma(req->caller, req->src, req->dst, req->len);
     dma_complete_handler(req, rc);
   }
 }
-
 // #endif
