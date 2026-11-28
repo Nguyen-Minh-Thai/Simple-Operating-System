@@ -32,6 +32,7 @@ static pthread_mutex_t kmm_lock = PTHREAD_MUTEX_INITIALIZER;
 #define OS_PGN(addr)       ((addr_t)(addr) >> PAGING64_ADDR_PT_SHIFT)
 #define OS_OFFST(addr)     ((addr_t)(addr) & (PAGING64_PAGESZ - 1))
 #define OS_ALIGNSZ(sz)     PAGING64_PAGE_ALIGNSZ(sz)
+#define DMA_QUEUE_CAP 16
 #else
 #define OS_PAGESZ          PAGING_PAGESZ
 #define OS_PGN(addr)       PAGING_PGN(addr)
@@ -90,8 +91,12 @@ static struct vm_area_struct *macos_get_target_vma(struct mm_struct *mm, int vma
     vma = vma->vm_next;
   }
 
-  return mm->mmap;
+  return NULL;
 }
+
+int dma_submit_async(struct pcb_t *caller, uint64_t src_phys,
+                     uint64_t dst_phys, uint64_t length);
+int dma_wait_all(void);
 
 /*enlist_vm_freerg_list - add new rg to freerg_list of its corresponding VMA
  *@mm: memory region
@@ -383,8 +388,8 @@ int libfree(struct pcb_t *proc, uint32_t reg_index)
     printf("libfree failed: PID=%d region=%d\n", proc->pid, reg_index);
     return -1;
   }
-  printf("%s:%d\n", __func__, __LINE__);
-#ifdef IODUMP
+
+  #ifdef IODUMP
   /* TODO dump IO content (if needed) */
   printf("===== PHYSICAL MEMORY AFTER DEALLOCATION =====\n");
   printf("PID=%d - Region=%d\n", proc->pid, reg_index);
@@ -595,7 +600,7 @@ int libread(
     uint32_t* destination)
 {
   BYTE data;
-  printf("%s:%d\n", __func__, __LINE__);
+
   int vmaid = 0;
   if (proc != NULL && proc->mm != NULL && source < PAGING_MAX_SYMTBL_SZ)
     vmaid = macos_find_vmaid_by_addr(proc->mm, proc->mm->symrgtbl[source].rg_start);
@@ -854,14 +859,14 @@ int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t
       return -1;
     }
 
-    /* A DMA burst must stay inside one frame on both sides */
+
     uint32_t left = size - copied;
     uint32_t smax = OS_PAGESZ - OS_OFFST(svaddr);
     uint32_t dmax = OS_PAGESZ - OS_OFFST(dvaddr);
     uint32_t chunk = left < smax ? left : smax;
     chunk = chunk < dmax ? chunk : dmax;
 
-    if (dma_submit_and_wait(caller, sphys, dphys, chunk) != 0)
+    if (dma_submit_async(caller, sphys, dphys, chunk) != 0)
     {
       printf("dma_memcpy failed: PID=%d DMA engine error\n", caller->pid);
       return -1;
@@ -870,12 +875,11 @@ int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t
     copied += chunk;
   }
 
-#ifdef IODUMP
-  printf("===== DMA MEMCPY DONE =====\n");
-  printf("PID=%d src_region=%d dst_region=%d offset=%u size=%u\n",
-         caller->pid, src, dst, offset, size);
-#endif
-
+  if (dma_wait_all() != 0)
+  {
+    printf("dma_memcpy failed: PID=%d DMA engine error\n", caller->pid);
+    return -1;
+  }
   return 0;
 }
 
@@ -1284,6 +1288,7 @@ struct dma_request_t {
   uint64_t len;
   int done;
   int result;
+  int detached;
 };
 
 static pthread_mutex_t dma_mb_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1291,51 +1296,128 @@ static pthread_cond_t dma_mb_newreq = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t dma_mb_done = PTHREAD_COND_INITIALIZER;
 static struct dma_request_t *dma_mailbox = NULL;
 
+static pthread_mutex_t dma_q_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t dma_q_has_req = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t dma_q_has_slot = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t dma_q_all_done = PTHREAD_COND_INITIALIZER;
+
+static struct dma_request_t *dma_ring[DMA_QUEUE_CAP];
+static int dma_head = 0;
+static int dma_tail = 0;
+static int dma_count = 0;
+static int dma_inflight = 0;
+static int dma_last_err = 0;
+
+
+static int dma_enqueue_req(struct pcb_t *caller, uint64_t src_phys,
+                          uint64_t dst_phys, uint64_t length, int detached,
+                          struct dma_request_t **out_req)
+{
+  if (caller == NULL || length == 0)
+    return -1;
+
+  struct dma_request_t *req = malloc(sizeof(struct dma_request_t));
+  if (req == NULL)
+    return -1;
+
+  req->caller = caller;
+  req->src = src_phys;
+  req->dst = dst_phys;
+  req->len = length;
+  req->done = 0;
+  req->result = -1;
+  req->detached = detached;
+
+  pthread_mutex_lock(&dma_q_lock);
+  while (dma_count == DMA_QUEUE_CAP)
+    pthread_cond_wait(&dma_q_has_slot, &dma_q_lock);
+
+  dma_ring[dma_tail] = req;
+  dma_tail = (dma_tail + 1) % DMA_QUEUE_CAP;
+  dma_count++;
+  dma_inflight++;
+  dma_last_err = 0;
+
+  pthread_cond_signal(&dma_q_has_req);
+  pthread_mutex_unlock(&dma_q_lock);
+
+  if (out_req != NULL)
+    *out_req = req;
+
+  return 0;
+}
+
+int dma_submit_async(struct pcb_t *caller, uint64_t src_phys,
+                     uint64_t dst_phys, uint64_t length)
+{
+  return dma_enqueue_req(caller, src_phys, dst_phys, length, 1, NULL);
+}
+
+int dma_wait_all(void)
+{
+  pthread_mutex_lock(&dma_q_lock);
+  while (dma_count > 0 || dma_inflight > 0)
+    pthread_cond_wait(&dma_q_all_done, &dma_q_lock);
+  int err = dma_last_err;
+  pthread_mutex_unlock(&dma_q_lock);
+  return err;
+}
+
+static void dma_complete_handler(struct dma_request_t *req, int rc)
+{
+#ifdef DMA_SW_FALLBACK
+  dma_done_callback();
+#endif
+
+  pthread_mutex_lock(&dma_q_lock);
+  req->result = rc;
+  req->done = 1;
+  if (rc != 0)
+    dma_last_err = -1;
+  dma_inflight--;
+
+  if (req->detached)
+    free(req);
+
+  if (dma_count == 0 && dma_inflight == 0)
+    pthread_cond_broadcast(&dma_q_all_done);
+
+  pthread_mutex_unlock(&dma_q_lock);
+}
+
 int dma_submit_and_wait(struct pcb_t *caller, uint64_t src_phys,
                         uint64_t dst_phys, uint64_t length)
 {
-  struct dma_request_t req;
+  struct dma_request_t *req = NULL;
+  if (dma_enqueue_req(caller, src_phys, dst_phys, length, 0, &req) != 0)
+    return -1;
 
-  req.caller = caller;
-  req.src = src_phys;
-  req.dst = dst_phys;
-  req.len = length;
-  req.done = 0;
-  req.result = -1;
+  pthread_mutex_lock(&dma_q_lock);
+  while (!req->done)
+    pthread_cond_wait(&dma_q_all_done, &dma_q_lock);
+  int rc = req->result;
+  free(req);
+  pthread_mutex_unlock(&dma_q_lock);
 
-  pthread_mutex_lock(&dma_mb_lock);
-
-  /* Wait for the mailbox slot to be free */
-  while (dma_mailbox != NULL)
-    pthread_cond_wait(&dma_mb_done, &dma_mb_lock);
-
-  /* Post the descriptor and ring the co-processor */
-  dma_mailbox = &req;
-  pthread_cond_signal(&dma_mb_newreq);
-
-  /* The CPU now sleeps until the completion interrupt */
-  while (!req.done)
-    pthread_cond_wait(&dma_mb_done, &dma_mb_lock);
-
-  pthread_mutex_unlock(&dma_mb_lock);
-
-  return req.result;
+  return rc;
 }
 
 void dma_worker_loop(void)
 {
   for (;;)
   {
-    struct dma_request_t *req;
+    struct dma_request_t *req = NULL;
 
-    pthread_mutex_lock(&dma_mb_lock);
-    while (dma_mailbox == NULL)
-      pthread_cond_wait(&dma_mb_newreq, &dma_mb_lock);
-    req = dma_mailbox;
-    pthread_mutex_unlock(&dma_mb_lock);
+    pthread_mutex_lock(&dma_q_lock);
+    while (dma_count == 0)
+      pthread_cond_wait(&dma_q_has_req, &dma_q_lock);
 
-    /* Make the OS physical RAM visible to the DMA engine over the
-     * system bus (BUS addressing) at the first served request */
+    req = dma_ring[dma_head];
+    dma_head = (dma_head + 1) % DMA_QUEUE_CAP;
+    dma_count--;
+    pthread_cond_signal(&dma_q_has_slot);
+    pthread_mutex_unlock(&dma_q_lock);
+
     if (!memory_bank_is_available() && req->caller != NULL &&
         req->caller->krnl != NULL && req->caller->krnl->mram != NULL)
     {
@@ -1343,24 +1425,9 @@ void dma_worker_loop(void)
                          (size_t)req->caller->krnl->mram->maxsz);
     }
 
-    /* Drive the DMA engine */
+
     int rc = do_dma(req->caller, req->src, req->dst, req->len);
-
-    /* Completion interrupt (IRQ line of the DMA module).
-     * The real RTL chip raises dma_done_callback() itself through its
-     * DPI import when ch_done goes high, so the OS must not raise it a
-     * second time. Only the software prototype (DMA_SW_FALLBACK) has no
-     * IRQ line of its own; there the co-processor raises it here. */
-#ifdef DMA_SW_FALLBACK
-    dma_done_callback();
-#endif
-
-    pthread_mutex_lock(&dma_mb_lock);
-    req->result = rc;
-    req->done = 1;
-    dma_mailbox = NULL;
-    pthread_cond_broadcast(&dma_mb_done);
-    pthread_mutex_unlock(&dma_mb_lock);
+    dma_complete_handler(req, rc);
   }
 }
 
